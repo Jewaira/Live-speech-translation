@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live Voice Translator</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px; background: #f5f5f5; }
+  .card { background: #fff; padding: 28px; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,.08); }
+  h1 { margin-top: 0; font-size: 1.5rem; }
+  select, button { font-size: 16px; padding: 10px 16px; border-radius: 6px; border: 1px solid #ccc; }
+  button { border: none; color: #fff; cursor: pointer; }
+  #start { background: #1f883d; }
+  #stop { background: #cf222e; }
+  button:disabled { background: #999; cursor: not-allowed; }
+  #status { margin: 16px 0; padding: 10px; background: #eef1f4; border-radius: 6px; }
+  .line { padding: 12px; margin: 8px 0; background: #fafafa; border-radius: 6px; }
+  .en { color: #555; }
+  .tr { font-size: 1.2rem; }
+  .ms { color: #888; font-size: .8rem; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Live Voice Translator</h1>
+  <p>Speak English. Every few seconds you'll see and hear the translation.</p>
+  <label>Translate to
+    <select id="lang">
+      <option value="hindi">Hindi (हिन्दी)</option>
+      <option value="punjabi">Punjabi (ਪੰਜਾਬੀ)</option>
+    </select>
+  </label>
+  <button id="start">Start</button>
+  <button id="stop" disabled>Stop</button>
+  <div id="status">Press Start and allow the microphone.</div>
+  <div id="log"></div>
+</div>
+<script>
+const SEGMENT_MS = 4000;   // each clip is a complete, playable audio file
+const $ = id => document.getElementById(id);
+let ws, stream, recorder, recording = false, current = null;
+const audioQueue = [];
+let playing = false;
+
+const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
+  .find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
+
+function setStatus(msg) { $('status').textContent = msg; }
+
+function playNext() {
+  if (playing || !audioQueue.length) return;
+  playing = true;
+  const audio = new Audio(audioQueue.shift());
+  audio.onended = audio.onerror = () => { playing = false; playNext(); };
+  audio.play();
+}
+
+function recordSegment() {
+  if (!recording) return;
+  const chunks = [];
+  recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+  recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+  recorder.onstop = () => {
+    const blob = new Blob(chunks, { type: recorder.mimeType });
+    if (ws && ws.readyState === WebSocket.OPEN && blob.size) ws.send(blob);
+    recordSegment();
+  };
+  recorder.start();
+  setTimeout(() => recorder.state === 'recording' && recorder.stop(), SEGMENT_MS);
+}
+
+$('start').onclick = async () => {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
+  } catch {
+    return setStatus('Microphone access was blocked.');
+  }
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws/live_translate/${$('lang').value}`);
+  ws.onmessage = e => {
+    const d = JSON.parse(e.data);
+    if (d.type === 'status' || d.type === 'error') setStatus(d.message);
+    if (d.type === 'transcription') {
+      current = document.createElement('div');
+      current.className = 'line';
+      current.innerHTML = `<div class="en"></div><div class="tr"></div><div class="ms"></div>`;
+      current.querySelector('.en').textContent = d.english;
+      $('log').prepend(current);
+    }
+    if (d.type === 'translation' && current) current.querySelector('.tr').textContent = d.text;
+    if (d.type === 'audio') { audioQueue.push('data:audio/mpeg;base64,' + d.data); playNext(); }
+    if (d.type === 'timings' && current) {
+      current.querySelector('.ms').textContent =
+        `speech-to-text ${d.speech_to_text_ms} ms · translation ${d.translation_ms} ms · ` +
+        `text-to-speech ${d.text_to_speech_ms} ms · total ${d.total_ms} ms`;
+    }
+  };
+  ws.onopen = () => { recording = true; recordSegment(); setStatus('Listening...'); };
+  ws.onclose = () => setStatus('Disconnected.');
+  $('start').disabled = true; $('stop').disabled = false; $('lang').disabled = true;
+};
+
+$('stop').onclick = () => {
+  recording = false;
+  if (recorder && recorder.state === 'recording') recorder.stop();
+  stream && stream.getTracks().forEach(t => t.stop());
+  setTimeout(() => ws && ws.close(), 500);
+  $('start').disabled = false; $('stop').disabled = true; $('lang').disabled = false;
+};
+</script>
+</body>
+</html>
